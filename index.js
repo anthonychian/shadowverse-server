@@ -3,6 +3,7 @@ const app = express();
 const http = require("http");
 const { Server } = require("socket.io");
 const cors = require("cors");
+const { GameRoom } = require("./gameRoom");
 
 app.use(cors());
 
@@ -33,6 +34,45 @@ const io = new Server(server, {
 
 // In-memory state store: roomId -> { socketId: cardState, ... }
 const roomStates = new Map();
+
+// Rules-enforced engine rooms: roomId -> GameRoom
+const engineRooms = new Map();
+
+function normalizeRoomId(room) {
+  if (room == null) return null;
+  return String(room).trim();
+}
+
+function getOrCreateEngineRoom(roomId, automated = false) {
+  const id = normalizeRoomId(roomId);
+  if (!id) return null;
+  if (!engineRooms.has(id)) {
+    engineRooms.set(id, new GameRoom(id, Boolean(automated)));
+  } else if (automated && !engineRooms.get(id).automated) {
+    engineRooms.get(id).automated = true;
+  }
+  return engineRooms.get(id);
+}
+
+function parseJoinPayload(raw) {
+  if (typeof raw === "string" || typeof raw === "number") {
+    return {
+      room: normalizeRoomId(raw),
+      playerId: null,
+      automated: false,
+      deck: null,
+    };
+  }
+  if (raw && typeof raw === "object") {
+    return {
+      room: normalizeRoomId(raw.room),
+      playerId: raw.playerId ?? null,
+      automated: Boolean(raw.automated),
+      deck: raw.deck ?? null,
+    };
+  }
+  return { room: null, playerId: null, automated: false, deck: null };
+}
 
 // Lobby registry: roomId -> { roomId, hostId, hostName, deckClass, isPrivate,
 // createdAt }. Drives the Home-page "active games" board. Live player counts are
@@ -177,6 +217,10 @@ app.get("/", (req, res) => {
   res.send(`<h1>Socket IO Start on Port: ${PORT}</h1>`);
 });
 
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok", mode: "hybrid", version: "0.2.0" });
+});
+
 // Proxy the Bushiroad decklog deck-view API. The browser can't call decklog
 // directly — it returns no CORS headers — so the client hits this same-origin
 // route (cors() is enabled app-wide above) and we relay the POST server-side,
@@ -313,29 +357,76 @@ io.on("connection", (socket) => {
       createdAt: Date.now(),
     });
 
+    getOrCreateEngineRoom(roomId, false);
+
     const room = io.sockets.adapter.rooms.get(roomId);
     console.log("Number of clients:", room ? room.size : 0);
     broadcastRooms();
   });
 
-  socket.on("join_room", (data) => {
+  socket.on("join_room", (payload) => {
+    const { room, playerId, automated, deck } = parseJoinPayload(payload);
+
+    if (automated) {
+      if (!room) {
+        socket.emit("join_error", { error: "Invalid room" });
+        return;
+      }
+
+      const gameRoom = getOrCreateEngineRoom(room, true);
+      const slot = gameRoom.addPlayer(socket.id, playerId);
+      if (slot == null) {
+        socket.emit("join_error", { error: "Room is full" });
+        return;
+      }
+
+      socket.join(room);
+      socketRoomMap.set(socket.id, room);
+      socket.data.room = room;
+      socket.data.playerId = playerId;
+      socket.data.slot = slot;
+      socket.data.automated = true;
+
+      socket.emit("joined", {
+        room,
+        slot,
+        automated: true,
+        serverMode: "authoritative",
+      });
+
+      if (deck) {
+        gameRoom.pendingDecks = gameRoom.pendingDecks || {};
+        gameRoom.pendingDecks[slot] = deck;
+        if (gameRoom.pendingDecks[0] && gameRoom.pendingDecks[1]) {
+          const views = gameRoom.startAutomatedGame([
+            gameRoom.pendingDecks[0],
+            gameRoom.pendingDecks[1],
+          ]);
+          io.to(room).emit("engine_state", views);
+          lobbyRooms.delete(room);
+          broadcastRooms();
+        }
+      }
+      return;
+    }
+
+    const data = room || (typeof payload === "string" ? payload : null);
     console.log(data);
-    const room = io.sockets.adapter.rooms.get(data);
+    if (!data) return;
+    const roomSet = io.sockets.adapter.rooms.get(data);
     const connected = getConnectedCount(data);
     console.log(
-      `[join_room] room=${data} raw_size=${room?.size ?? 0} connected=${connected}`,
+      `[join_room] room=${data} raw_size=${roomSet?.size ?? 0} connected=${connected}`,
     );
-    if (room && connected < 2) {
+    if (roomSet && connected < 2) {
       socket.join(data);
       socketRoomMap.set(socket.id, data);
       console.log("Number of clients:", getConnectedCount(data));
       socket.to(data).emit("online", socket.id);
       io.in(data).emit("start_game");
-      // Room is now 2/2 and the game is starting — pull it from the open-games
-      // board so no third player can try to join.
       lobbyRooms.delete(data);
       broadcastRooms();
-    } else if (room && connected >= 2) {
+    } else if (roomSet && connected >= 2) {
       console.log("Room is full 2/2");
     } else {
       console.log("No room available");
@@ -343,21 +434,76 @@ io.on("connection", (socket) => {
   });
 
   socket.on("rejoin_room", (data) => {
-    const room = io.sockets.adapter.rooms.get(data);
-    // Re-add the socket whenever it isn't already a member — INCLUDING when the
-    // room no longer exists (server restart, or both players had dropped so the
-    // room was emptied). In that case socket.join recreates it. The previous
-    // `if (room && ...)` guard silently no-opped a reconnect into an empty room,
-    // orphaning the socket: it was never put back in the room and never got a
-    // state resync, so the reconnect "didn't work" and the desync persisted.
+    const roomId = normalizeRoomId(data);
+    if (!roomId) return;
+
+    const engineRoom = engineRooms.get(roomId);
+    if (engineRoom?.automated) {
+      const slot = engineRoom.addPlayer(socket.id, socket.data.playerId);
+      if (slot == null) return;
+
+      socket.join(roomId);
+      socketRoomMap.set(socket.id, roomId);
+      socket.data.room = roomId;
+      socket.data.slot = slot;
+      socket.data.automated = true;
+
+      socket.emit("joined", {
+        room: roomId,
+        slot,
+        automated: true,
+        serverMode: "authoritative",
+      });
+
+      if (engineRoom.state) {
+        socket.emit("engine_state", engineRoom.broadcastViews());
+      }
+      return;
+    }
+
+    const room = io.sockets.adapter.rooms.get(roomId);
     if (!room || !room.has(socket.id)) {
-      socket.join(data);
-      socketRoomMap.set(socket.id, data);
-      socket.to(data).emit("online", socket.id);
+      socket.join(roomId);
+      socketRoomMap.set(socket.id, roomId);
+      socket.to(roomId).emit("online", socket.id);
       console.log(
-        `[rejoin_room] ${socket.id} rejoined ${data} (${getConnectedCount(data)} clients)`,
+        `[rejoin_room] ${socket.id} rejoined ${roomId} (${getConnectedCount(roomId)} clients)`,
       );
-      requestStateWithRetry(socket, data);
+      requestStateWithRetry(socket, roomId);
+    }
+  });
+
+  socket.on("engine_action", ({ actionId, action }) => {
+    const room = socket.data.room;
+    if (!room) {
+      socket.emit("engine_error", { actionId, error: "Not in a room" });
+      return;
+    }
+    const gameRoom = engineRooms.get(room);
+    if (!gameRoom?.automated) {
+      socket.emit("engine_error", {
+        actionId,
+        error: "Room not in Rules Enforced mode",
+      });
+      return;
+    }
+    const result = gameRoom.applyPlayerAction(socket.id, { ...action, actionId });
+    if (!result.ok) {
+      socket.emit("engine_error", { actionId, error: result.error });
+      return;
+    }
+    io.to(room).emit("engine_state", result.views);
+  });
+
+  socket.on("request_engine_state", () => {
+    const room = socket.data.room;
+    if (!room) return;
+    const gameRoom = engineRooms.get(room);
+    if (!gameRoom?.state) return;
+
+    const views = gameRoom.broadcastViews();
+    if (views) {
+      socket.emit("engine_state", views);
     }
   });
 
@@ -388,10 +534,16 @@ io.on("connection", (socket) => {
 
   socket.on("store_state", ({ room, playerId, state }) => {
     if (!room || !playerId) return;
-    if (!roomStates.has(room)) {
-      roomStates.set(room, {});
+    const roomId = normalizeRoomId(room);
+    const engineRoom = engineRooms.get(roomId);
+    if (engineRoom?.automated) {
+      engineRoom.storeLegacySnapshot(playerId, state);
+      return;
     }
-    roomStates.get(room)[playerId] = state;
+    if (!roomStates.has(roomId)) {
+      roomStates.set(roomId, {});
+    }
+    roomStates.get(roomId)[playerId] = state;
   });
 
   socket.on("request_stored_state", ({ room, playerId }) => {

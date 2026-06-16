@@ -1,22 +1,23 @@
 {
-  "name": "server",
-  "version": "1.0.0",
-  "description": "",
+  "name": "shadowverse-server",
+  "version": "0.2.0",
+  "description": "Shadowverse multiplayer server (lobby, manual sync, and rules-enforced engine mode)",
   "main": "index.js",
   "scripts": {
+    "postinstall": "node scripts/ensure-engine.js",
     "start": "node index.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "node index.js"
   },
   "author": "",
   "license": "ISC",
   "dependencies": {
     "cors": "^2.8.5",
-    "express": "^4.18.2",
-    "nodemon": "^3.0.3",
-    "socket.io": "^4.8.1"
+    "express": "^4.19.2",
+    "socket.io": "^4.8.1",
+    "sve-engine": "file:vendor/shadowverse-client/packages/sve-engine"
   },
   "engines": {
-    "node": "20.9.0",
-    "npm": "10.1.0"
+    "node": ">=20.9.0",
+    "npm": ">=10.1.0"
   }
 }
