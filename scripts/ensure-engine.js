@@ -15,7 +15,10 @@ function run(cmd, cwd) {
 }
 
 function linkSiblingClientIfPresent() {
-  const siblingEngine = path.join(siblingClient, "packages/sve-engine/package.json");
+  const siblingEngine = path.join(
+    siblingClient,
+    "packages/sve-engine/package.json",
+  );
   if (!fs.existsSync(siblingEngine) || fs.existsSync(vendorRoot)) return;
   fs.mkdirSync(path.dirname(vendorRoot), { recursive: true });
   const type = process.platform === "win32" ? "junction" : "dir";
@@ -23,12 +26,12 @@ function linkSiblingClientIfPresent() {
   console.log("[ensure-engine] Linked local shadowverse-client checkout");
 }
 
+linkSiblingClientIfPresent();
+
 if (fs.existsSync(engineDist)) {
   console.log("[ensure-engine] sve-engine already built");
   process.exit(0);
 }
-
-linkSiblingClientIfPresent();
 
 if (!fs.existsSync(path.join(engineDir, "package.json"))) {
   const repo =
@@ -43,9 +46,10 @@ if (!fs.existsSync(path.join(engineDir, "package.json"))) {
     vendorDir,
   );
   run("git sparse-checkout set packages/sve-engine", vendorRoot);
+  console.log("[ensure-engine] Installing sve-engine dependencies...");
+  run("npm install", engineDir);
 }
 
-console.log("[ensure-engine] Installing and building sve-engine...");
-run("npm install", engineDir);
+console.log("[ensure-engine] Building sve-engine...");
 run("npm run build", engineDir);
 console.log("[ensure-engine] Done");
